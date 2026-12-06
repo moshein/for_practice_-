@@ -1,0 +1,990 @@
+---
+title: "DS211 | Linear and Nonlinear Models"
+subtitle: "Weeks 13–14: Understanding, Fitting, and Defending Nonlinear Regression Models"
+author: "Student Lecture and Laboratory Tutorial"
+date: ""
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    number_sections: true
+    theme: readable
+    df_print: paged
+  pdf_document:
+    toc: true
+    number_sections: true
+fontsize: 11pt
+geometry: margin=1in
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, message = FALSE, warning = TRUE,
+  fig.width = 7, fig.height = 4.3, fig.align = "center"
+)
+options(digits = 4, width = 85)
+```
+
+> **Our central question:** When a straight line is not enough, how can we choose a meaningful curve, estimate its parameters in R, and show that the curve deserves to be trusted?
+
+# Before we begin: What is different this time?
+
+In Weeks 10–12, you compared regression models, selected predictors, and learned to use **generalized linear models (GLMs)** for binary outcomes, counts, and other response types. This time, we examine a different modeling problem: **a continuous outcome changes with a predictor according to a particular curved rule**—for example, a population grows proportionally, a substance decays, or a tree approaches a growth limit.
+
+Your goal is not to memorize another R function. It is to explain **why the shape makes sense, how R finds the curve, and whether the fitted curve supports a defensible conclusion**.
+
+**Class expectation:** Read each situation before running the code. Run chunks in order. Examine **your actual R output** rather than copying a printed number from somebody else. Some interpretation checkpoints are intentionally left for you to complete.
+
+```{r readiness-check}
+# The Orange and Puromycin datasets come with standard R installations.
+data(Orange)
+data(Puromycin)
+
+nrow(Orange)
+head(Orange)
+str(Orange)
+```
+
+**RStudio survival check:** What is created by `data(Orange)`? What do `head()` and `str()` reveal? Why might an R Markdown file work when you run chunks manually but fail when you click **Knit**? `data(Orange)` loads the specific dataset, which in this case is the Orange dataset. `head()` reveals the first 5 rows of the data, while `str()` reveals its internal structure.
+
+# Lecture 13 \| How do we fit a curve rather than a straight line?
+
+## 1. Begin with a situation, not an equation
+
+Imagine measuring the size of a growing bacterial culture every hour. Initially, the amount changes slowly. Later, it grows faster because there is more culture already present. A straight line assumes the **same absolute increase per hour**. But your observed growth may follow a rule closer to **the same percentage increase per hour**.
+
+These two stories are different:
+
+- **Linear growth:** *Add roughly the same number of units every hour.*
+- **Exponential growth:** *Multiply by roughly the same factor every hour.*
+
+Other problems behave differently. A medicine concentration may shrink by a similar **percentage** each hour (exponential decay), while a tree's growth may begin quickly and then **level off** (saturating growth).
+
+**A quick gallery of possible curved mechanisms:**
+
+| Shape | Example mean function | Plain-language story |
+|:-----------------------|:-----------------------|:-----------------------|
+| Exponential | $A e^{kx}$ | Changes by a similar percentage each period |
+| Power-law | $A x^b$ (for $x>0$) | The rate of change depends on the scale of $x$ |
+| Michaelis--Menten | $V_m x/(K+x)$ | Rises quickly and then approaches a limit |
+| Logistic growth | $A/[1+e^{(m-x)/s}]$ | Starts slowly, rises rapidly, then levels off |
+
+Do not choose a function simply because its curve resembles your scatterplot. Ask what assumptions its shape implies.
+
+**Decision first:** Before choosing a model, ask whether the process has a plausible mechanism and what happens as the predictor increases.
+
+## 2. A curved line does NOT always mean a nonlinear regression model
+
+In statistical modeling, the word *nonlinear* can describe two different things:
+
+1.  **Nonlinear-looking relationship:** The graph of the outcome versus the predictor bends.
+2.  **Nonlinear in the parameters:** The unknown coefficients enter the equation nonlinearly and generally require an iterative fitting method.
+
+For example, the model
+
+$$y = \beta_0 + \beta_1 x + \beta_2 x^2 + \varepsilon$$
+
+can draw a curve, **but it is linear in** $\beta_0,\beta_1,\beta_2$. We can fit it with `lm()`.
+
+By contrast,
+
+$$y = A e^{kx} + \varepsilon$$
+
+is nonlinear in the unknown parameter $k$ because $k$ sits inside an exponential. This is a natural candidate for `nls()`.
+
+| Approach | What it models | Common R function | Important distinction |
+|:-----------------|:-----------------|:-----------------|:-----------------|
+| Straight-line regression | Continuous outcome with a straight-line mean | `lm(y ~ x)` | Constant absolute slope |
+| Polynomial regression | Curved mean using powers of predictors | `lm(y ~ x + I(x^2))` | Still linear in its coefficients |
+| Generalized linear model | Outcome with a chosen family and link (e.g., binary or count) | `glm()` | A GLM is not the same thing as `nls()` |
+| Nonlinear least squares | Continuous outcome with a mean function nonlinear in its parameters | `nls()` | Needs a model function and usually starting values |
+
+**Important connection to Week 11:** *Logistic regression* with `glm(..., family = binomial())` models a **binary event's probability**. A *logistic growth curve* fitted using `nls()` can model a **continuous measurement approaching a plateau**. They share a mathematical shape but answer different research questions.
+
+### See the difference in R
+
+We simulate a continuous outcome with exponential growth. Because we made the example ourselves, we know the underlying growth rule. In a real investigation, that rule would have to be proposed and tested.
+
+```{r week13-simulate}
+set.seed(1314)                   # Makes the example reproducible
+x <- seq(0, 10, length.out = 40) # 40 measurements from x = 0 to 10
+true_A <- 10                     # Starting level in the simulation
+true_k <- 0.20                   # Exponential growth rate per x-unit
+
+# Add small measurement noise to make the data realistic.
+y <- true_A * exp(true_k * x) + rnorm(length(x), mean = 0, sd = 1.5)
+exp_data <- data.frame(x = x, y = y)
+
+head(exp_data)
+summary(exp_data)
+```
+
+**Read this in plain English:** Start at about 10 units, increase according to an exponential pattern, then allow some random measurement error.
+
+```{r week13-curvature-plot}
+straight_fit <- lm(y ~ x, data = exp_data)
+curved_lm <- lm(y ~ x + I(x^2), data = exp_data)
+
+plot(exp_data$x, exp_data$y,
+     pch = 19, col = "gray35",
+     xlab = "Time / predictor x", ylab = "Observed outcome y",
+     main = "Same data, different candidate shapes")
+
+curve(predict(straight_fit, newdata = data.frame(x = x)),
+      from = 0, to = 10, add = TRUE, col = "firebrick", lwd = 2)
+curve(predict(curved_lm, newdata = data.frame(x = x)),
+      from = 0, to = 10, add = TRUE, col = "steelblue", lwd = 2)
+legend("topleft", c("Straight lm", "Curved polynomial lm"),
+       col = c("firebrick", "steelblue"), lty = 1, lwd = 2, bty = "n")
+```
+
+The blue line can bend even though it was fitted using `lm()`. Therefore, **seeing a curve is not enough to conclude that `nls()` is required**.
+
+**Interpretation checkpoint 1:** Explain why `lm(y ~ x + I(x^2))` can draw a curve without becoming a nonlinear-in-parameters regression model. What additional reason would justify an exponential model instead of simply adding $x^2$? `lm(y ~ x + I(x^2))` can still draw a curve because it's a quadratic function. Quadratic function is still considered to be a linear model because theyre classified as linear in its coefficients.
+
+## 3. Exponential regression: What do A and k actually mean?
+
+Our proposed exponential mean function is:
+
+$$\hat y = A e^{kx}$$
+
+Read it as: *The predicted outcome starts at A when x = 0, and changes by a constant multiplier for each additional unit of x.*
+
+- **A (starting level):** At $x=0$, the predicted value is $A$.
+- **k (growth or decay parameter):** Positive $k$ means growth; negative $k$ means decay; $k=0$ means no change under this equation.
+- $e^k$ (one-unit multiplier): For each additional unit of $x$, the fitted mean is multiplied by $e^k$.
+
+The same model can also be written as $A b^x$, where $b=e^k$. This is why the rate is best explained as a **multiplier**, not as adding a fixed number.
+
+**A common trap:** If $k=0.20$, it is not exactly correct to say the outcome increases by 20% every period. Its exact one-unit multiplier is $e^{0.20}$, giving approximately **22.1% growth per period**.
+
+```{r exponential-parameter-intuition}
+k_demo <- 0.20
+one_step_multiplier <- exp(k_demo)
+percent_growth <- 100 * (one_step_multiplier - 1)
+
+round(one_step_multiplier, 3)
+round(percent_growth, 1)
+
+# For the same model, compare predictions at two consecutive x values.
+A_demo <- 10
+c(at_x_3 = A_demo * exp(k_demo * 3),
+  at_x_4 = A_demo * exp(k_demo * 4))
+```
+
+**Interpretation checkpoint 2:** If $k=-0.10$, should the expected outcome increase or decrease as $x$ increases? Decrease
+
+What multiplier would you use for a one-unit change? 0.9048
+
+```{r}
+exp(-0.10)
+```
+
+Is a negative prediction possible under the equation $A e^{kx}$ when $A>0$? No because A is already positive
+
+## 4. Nonlinear least squares: How does R find the curve?
+
+Let's say R tries a curve that predicts 20 insects but the observed count is 17. The **residual** is the observed value minus the predicted value: $17-20=-3$.
+
+We want a curve whose residuals are generally small. Least squares adds the **squared** residuals:
+
+$$\text{SSE}(A,k)=\sum_{i=1}^{n}\left[y_i-Ae^{kx_i}\right]^2$$
+
+Why square? It prevents positive and negative errors from canceling out, and makes large errors matter more.
+
+Unlike ordinary least squares for a fixed linear design, we usually cannot write a simple direct formula for the best $A$ and $k$. Instead, `nls()` **starts with guesses and repeatedly adjusts the parameters** until it cannot find a useful further reduction in SSE. This is called **iterative optimization**. One standard approach is *Gauss--Newton*, which uses a local approximation of the nonlinear curve to suggest a better set of parameter values. You do not need to derive its matrix equations yet; you do need to understand that the **starting values and convergence checks matter**.
+
+### Try being the optimizer yourself
+
+Before asking `nls()` to fit the curve, let's compare a small number of candidate parameter combinations. The grid below is **not** a replacement for `nls()`; it is a way to see the idea of a search.
+
+```{r manual-sse-search}
+# Make a simple function: how much total squared error would a curve have?
+curve_sse <- function(A, k, data) {
+  predicted <- A * exp(k * data$x)
+  sum((data$y - predicted)^2)
+}
+
+candidate_settings <- expand.grid(
+  A = c(8, 10, 12),
+  k = c(0.15, 0.20, 0.25)
+)
+
+candidate_settings$SSE <- mapply(
+  curve_sse, candidate_settings$A, candidate_settings$k,
+  MoreArgs = list(data = exp_data)
+)
+
+candidate_settings[order(candidate_settings$SSE), ]
+```
+
+**Understand the code:** `function()` defines a reusable calculation, `expand.grid()` creates combinations of guesses, `mapply()` evaluates each combination, and `order()` sorts the guesses from smallest SSE to largest.
+
+**Interpretation checkpoint 3:** Which tested pair of parameters had the smallest SSE? The tested pair, A=10 and k=0.20
+
+Why does that **not** prove it is the best pair among every possible value of $A$ and $k$? It's because nls() only finds the local smallest SSE and not the global smallest SSE
+
+## 5. Fit the exponential model with nls()
+
+```{r first-nls-fit}
+exp_nls <- nls(
+  y ~ A * exp(k * x),
+  data = exp_data,
+  start = list(A = 8, k = 0.15)
+)
+
+summary(exp_nls)
+coef(exp_nls)
+```
+
+Read this code line by line:
+
+| Code | Meaning |
+|:-----------------------------------|:-----------------------------------|
+| `nls()` | Fit a nonlinear mean function by least squares |
+| `y ~ A * exp(k * x)` | The curve that R is allowed to adjust |
+| `data = exp_data` | Where the observed `x` and `y` values live |
+| `start = list(A = 8, k = 0.15)` | Reasonable **initial guesses**, not fixed final answers |
+| `summary(exp_nls)` | Show fitted estimates, approximate uncertainty, and residual information |
+| `coef(exp_nls)` | Return the estimated parameters `A` and `k` |
+
+**Important distinction:** The values `A = 8` and `k = 0.15` are the starting point of the search. They do **not** tell R to keep those values forever.
+
+### How to read the nls summary without getting lost
+
+| Summary item | What R is telling you | What it does **not** prove |
+|:-----------------------|:-----------------------|:-----------------------|
+| `Estimate` | The fitted value of a parameter such as `A` or `k` | That the parameter equals the true physical value |
+| `Std. Error` | Approximate uncertainty in a parameter estimate | That the model shape is scientifically correct |
+| `t value` and `Pr(>|t|)` | Approximate tests under the fitted model's assumptions | Good predictions on unseen data |
+| `Residual standard error` | Typical residual size under the assumed error model, in outcome units | A guaranteed maximum prediction error |
+| `Number of iterations` | How many numerical updates the optimizer needed | That the fitted solution must be globally best |
+
+A well-behaved result has to make sense **statistically and contextually**. A tidy summary table does not replace the plots and validation that follow.
+
+### Translate the fitted coefficients into everyday language
+
+```{r interpret-nls-coefficients}
+A_hat <- unname(coef(exp_nls)["A"])
+k_hat <- unname(coef(exp_nls)["k"])
+
+interpretation_values <- data.frame(
+  quantity = c("Estimated level at x=0",
+               "One-unit multiplier",
+               "One-unit percentage change"),
+  value = c(A_hat, exp(k_hat), 100 * (exp(k_hat) - 1))
+)
+round(interpretation_values$value, 3)
+interpretation_values
+```
+
+Use this interpretation pattern, replacing the blanks with **your actual output**:
+
+> *The fitted model estimates an outcome of about 10.119 units when x = 0. For each additional unit of x, the expected outcome is multiplied by 1.221, corresponding to approximately 22.068% change*. These are estimates of the modeled relationship, not a guarantee for each future observation.
+
+### Predict for a new observation
+
+```{r nls-predict-new}
+new_case <- data.frame(x = 6)
+predicted_at_6 <- predict(exp_nls, newdata = new_case)
+predicted_at_6
+
+# Always state the x value and the measurement unit when reporting a prediction.
+```
+
+**Interpretation checkpoint 4:** What does your `predicted_at_6` represent? it represents the predicted outcome of 33.48 when x = 6
+
+Does it guarantee that the next observation at `x = 6` will have exactly that value? Why not? No because it's just a predicted value and not a guarantee
+
+## 6. Inspect model fit rather than trusting a small p-value
+
+For `nls()`, estimated parameter standard errors and t-tests are typically **approximate**, and rely on assumptions about the error process and a well-behaved fit. A small p-value does not prove that the curve is the right shape or that it will predict new observations accurately.
+
+First, let us compare fitted values with actual values.
+
+```{r nls-fitted-and-residuals}
+exp_data$fitted_nls <- fitted(exp_nls)
+exp_data$residual_nls <- residuals(exp_nls)
+head(exp_data[, c("x", "y", "fitted_nls", "residual_nls")])
+
+rmse <- function(actual, predicted) {
+  sqrt(mean((actual - predicted)^2))
+}
+mae <- function(actual, predicted) {
+  mean(abs(actual - predicted))
+}
+
+c(training_RMSE = rmse(exp_data$y, exp_data$fitted_nls),
+  training_MAE = mae(exp_data$y, exp_data$fitted_nls))
+```
+
+**Be precise:** MAE describes the average absolute error. RMSE gives larger errors more weight. Both have the **same units as the outcome**; smaller is preferred for prediction error. These are **training** errors, since the same observations were used to fit the model.
+
+```{r nonlinear-diagnostic-plots}
+old_par <- par(mfrow = c(1, 2))
+
+plot(exp_data$x, exp_data$y, pch = 19, col = "gray35",
+     xlab = "x", ylab = "Observed y",
+     main = "Observed data and fitted curve")
+curve(A_hat * exp(k_hat * x), from = 0, to = 10,
+      add = TRUE, col = "steelblue", lwd = 2)
+legend("topleft", "Fitted exponential curve", lty = 1,
+       col = "steelblue", lwd = 2, bty = "n")
+
+plot(fitted(exp_nls), residuals(exp_nls), pch = 19,
+     xlab = "Fitted outcome", ylab = "Observed - fitted",
+     main = "Residuals versus predictions")
+abline(h = 0, lty = 2, col = "gray40")
+
+par(old_par)
+```
+
+**How to read the residual plot:**
+
+- Residuals **around zero** are generally more reassuring than a clear curve or trend.
+- A **curved pattern** may mean our chosen equation is missing an important feature.
+- Increasing or decreasing **spread** can signal changing error variance.
+- A few very large residuals deserve investigation, not automatic deletion.
+
+A residual plot that looks reasonably scattered is **supporting evidence**, not proof that the model is perfect. Always consider the data source, sampling design, model assumptions, and the purpose of prediction.
+
+**Interpretation checkpoint 5:** Describe one feature in *your* residual plot, using the axes as evidence. What would make you question this exponential model? The residual vs prediction plot do not have any noticeable patterns. The residuals show to be in constant variance. Although the plot don't show any patterns, I still want to ask whether the residuals are independent from each other or not.
+
+## 7. Why do starting values matter?
+
+`nls()` does not magically know the curve's parameters. Poor starting values can cause failure to converge or lead a fitting algorithm toward an unhelpful solution. Complex nonlinear functions can even have more than one local solution.
+
+For a simple exponential model, reasonable starting ideas are:
+
+- **A:** If data near $x=0$ exist, begin near their observed outcome level.
+- **k:** If the outcome generally grows, start with a modest positive value; if it decays, start with a modest negative value.
+- **Units:** A growth parameter per day differs from one per month; do not ignore the unit of $x$.
+
+```{r alternative-starts}
+# Two reasonable starting points for the SAME data and model.
+fit_start_1 <- nls(y ~ A * exp(k * x), data = exp_data,
+                   start = list(A = 9, k = 0.18))
+fit_start_2 <- nls(y ~ A * exp(k * x), data = exp_data,
+                   start = list(A = 11, k = 0.22))
+
+rbind(start_1 = coef(fit_start_1),
+      start_2 = coef(fit_start_2))
+```
+
+If these estimates are similar, it is reassuring **for these particular starting values**, but does not guarantee that every starting point will converge or that the model is scientifically right.
+
+**R troubleshooting:** If you see `object 'x' not found`, verify `data=` and variable names. If you see a convergence or singular-gradient error, inspect the formula, whether the data support the curve, units, and starting guesses. Do not repeatedly change numbers at random and then report only the one run that succeeded.
+
+## 8. The log-transform shortcut: useful, but not identical to nls()
+
+Sometimes an exponential curve can be written as a straight line after taking logarithms:
+
+$$\hat y = A e^{kx} \quad\Longrightarrow\quad \log(\hat y) = \log(A) + kx.$$
+
+That suggests fitting `lm(log(y) ~ x)`. But this is **not the same estimation problem** as minimizing squared errors on the original $y$ scale.
+
+- `nls(y ~ A * exp(k*x))` minimizes squared deviations in **original outcome units**.
+- `lm(log(y) ~ x)` minimizes squared deviations in **log outcome units**.
+- The log method requires **strictly positive observed y values**.
+- Directly exponentiating a log-scale fitted value generally estimates a typical log-scale center, **not automatically the arithmetic mean** on the original scale.
+
+For the additive-error simulation in this lecture, the original-scale error model is the one we built. That gives the direct `nls()` model a natural motivation here; it does **not** make `nls()` universally superior or more robust.
+
+```{r log-transform-fit}
+# Logarithms require strictly positive outcomes.
+stopifnot(all(exp_data$y > 0))
+
+log_lm <- lm(log(y) ~ x, data = exp_data)
+summary(log_lm)
+
+log_A <- unname(coef(log_lm)["(Intercept)"])
+log_k <- unname(coef(log_lm)["x"])
+
+# Convert the intercept back to the original starting-level scale.
+c(A_from_log_lm = exp(log_A), k_from_log_lm = log_k)
+coef(exp_nls)
+```
+
+**Do not write:** “The two models have the same method because both produce a curve.” They may produce similar fitted shapes, but the objective functions, error assumptions, and sometimes the conclusions differ.
+
+### Compare three approaches on the SAME outcome scale
+
+```{r compare-curves-original-scale}
+exp_data$pred_straight <- predict(straight_fit, newdata = exp_data)
+exp_data$pred_log_lm <- exp(predict(log_lm, newdata = exp_data))
+exp_data$pred_nls <- predict(exp_nls, newdata = exp_data)
+
+comparison_training <- data.frame(
+  Model = c("Straight-line lm", "Log-transformed lm", "Direct exponential nls"),
+  RMSE_original_y = c(
+    rmse(exp_data$y, exp_data$pred_straight),
+    rmse(exp_data$y, exp_data$pred_log_lm),
+    rmse(exp_data$y, exp_data$pred_nls)
+  ),
+  MAE_original_y = c(
+    mae(exp_data$y, exp_data$pred_straight),
+    mae(exp_data$y, exp_data$pred_log_lm),
+    mae(exp_data$y, exp_data$pred_nls)
+  )
+)
+comparison_training
+```
+
+These numbers describe **fit on the same observations used for estimation**, not evidence that a model will be best on new observations. Also, do **not** compare the ordinary AIC for `lm(log(y) ~ x)` directly with the AIC for a model fitted to untransformed `y` and assume the raw values are on the same likelihood scale.
+
+**Interpretation checkpoint 6:** Which approach has the smallest **original-scale** training RMSE? Using the exponential model produced the smallest original scale of RMSE.
+
+Why would it be unfair to compare an RMSE measured in log-units directly with an RMSE measured in the original outcome units? Because the 2 models measure different scales. Exponential model measures the original units, while the log transformed measures in logarithmic units. 
+
+## 9. Test your models on observations they have not seen
+
+Recall from Week 10: a model can fit the training data impressively and still perform poorly on new cases. We now use **the same training/test rows** for all three candidates.
+
+```{r nonlinear-test-split}
+set.seed(211)
+train_rows <- sample(seq_len(nrow(exp_data)),
+                     size = floor(0.75 * nrow(exp_data)))
+
+training <- exp_data[train_rows, c("x", "y")]
+testing  <- exp_data[-train_rows, c("x", "y")]
+
+nrow(training)
+nrow(testing)
+
+train_straight <- lm(y ~ x, data = training)
+train_log <- lm(log(y) ~ x, data = training)
+train_nls <- nls(y ~ A * exp(k * x), data = training,
+                 start = list(A = 8, k = 0.15))
+
+# The test set is used here ONLY to evaluate, not to fit or select parameters.
+pred_straight <- predict(train_straight, newdata = testing)
+pred_log <- exp(predict(train_log, newdata = testing))
+pred_nls <- predict(train_nls, newdata = testing)
+
+prediction_results <- data.frame(
+  Model = c("Straight-line lm", "Log-transformed lm", "Direct exponential nls"),
+  Test_RMSE = c(rmse(testing$y, pred_straight),
+                rmse(testing$y, pred_log),
+                rmse(testing$y, pred_nls)),
+  Test_MAE = c(mae(testing$y, pred_straight),
+               mae(testing$y, pred_log),
+               mae(testing$y, pred_nls))
+)
+prediction_results
+```
+
+**Fair comparison rules:**
+
+1.  Fit and choose model settings using **training data only**.
+2.  Evaluate all candidate predictions against the **same held-out outcomes**.
+3.  Use the **same outcome units** for RMSE and MAE.
+4.  If observations are collected over time and the goal is to forecast the future, a **chronological** validation split is often more appropriate than a random split.
+5.  One small test set is not definitive; repeated validation and more data can improve reliability.
+
+**Interpretation checkpoint 7:** Which model has the smallest test RMSE? The log transformed produced the smallest test RMSE
+
+Is it also the one with the smallest test MAE? If they differ, which error type matters more for the real-world decision? Yes, it's the same model with the smallest test MAE. if they differ, RMSE matters more because it penalizes big errors greatly compared to MAE.
+
+# Lecture 14 \| Growth, decay, saturation, and defensible conclusions
+
+## 10. Exponential decay: When the same percentage disappears
+
+**Situation:** A chemical amount decreases over time. Suppose approximately the same **percentage** disappears per hour. This is different from subtracting the same number of grams each hour.
+
+We write:
+
+$$\hat y = A e^{kx}, \qquad k<0.$$
+
+When $k$ is negative, $e^k$ is between zero and one. The model predicts that the amount gets smaller as time passes, while remaining positive if $A>0$.
+
+### Create and fit decay data
+
+```{r decay-data}
+set.seed(456)
+decay_time <- 0:29
+amount <- 50 * exp(-0.05 * decay_time) +
+  rnorm(length(decay_time), mean = 0, sd = 1)
+
+decay_data <- data.frame(time = decay_time, amount = amount)
+
+plot(decay_data$time, decay_data$amount,
+     pch = 19, col = "gray35",
+     xlab = "Time (hours)", ylab = "Amount remaining (units)",
+     main = "A process that decreases over time")
+```
+
+```{r decay-fit}
+decay_fit <- nls(
+  amount ~ A * exp(k * time),
+  data = decay_data,
+  start = list(A = 45, k = -0.06)
+)
+
+summary(decay_fit)
+coef(decay_fit)
+
+A_decay <- unname(coef(decay_fit)["A"])
+k_decay <- unname(coef(decay_fit)["k"])
+
+curve(A_decay * exp(k_decay * x), from = 0, to = 29,
+      xlab = "Time (hours)", ylab = "Estimated amount remaining",
+      main = "Fitted exponential decay", lwd = 2, col = "steelblue")
+points(decay_data$time, decay_data$amount, pch = 19, col = "gray35")
+```
+
+**Interpretation checkpoint 8:** What sign do you expect for `k`? negative sign
+
+What does `A` represent? Why would a model that predicts a negative remaining amount be questionable for this physical process? `A` represents the estimated predicted value. A model predicts a negative amount because it illustrates decay of a chemical (in this example) 
+
+## 11. Half-life: When will half of the amount remain?
+
+**Half-life** means the time required for a decaying quantity to fall to **half** of its current amount. For our exponential model with $k<0$:
+
+$$t_{1/2}=\frac{\log(2)}{-k}$$
+
+The denominator is positive because $k$ is negative. Half-life is expressed in the **same units as the time predictor**.
+
+```{r decay-half-life}
+# Compute half-life only when the estimated process actually decays.
+half_life_est <- if (k_decay < 0) log(2) / (-k_decay) else NA_real_
+half_life_true <- log(2) / 0.05  # Known only because WE simulated the data
+
+c(estimated_half_life = half_life_est,
+  simulation_half_life = half_life_true)
+```
+
+**In everyday language:** If the estimated half-life were 14 hours, we would expect the modeled amount to fall from 50 to 25 in about 14 hours, then from 25 to 12.5 in another 14 hours—under the same model and conditions.
+
+**Important trap:** Half-life is **not** the same as the time until the substance reaches zero. A positive exponential decay curve approaches zero without reaching it exactly.
+
+**Interpretation checkpoint 9:** Explain what your estimated half-life means, including its units.  **the model estimated half life of a chemical substance of 14.22 hours. This indicates that for every 14.22 hours, the remaining amount of a chemical substance decreases by 50%.**
+
+Why would reporting “half-life = 14” without a unit be incomplete? **It's incomplete because it doesn't have a fixed unit. A half life can be expressed in different units of time**
+
+## 12. Saturating growth: What if the curve cannot grow forever?
+
+Exponential growth keeps accelerating as $x$ increases. But many real-world systems cannot grow without limit. Trees, populations with limited resources, and some biological responses may approach an upper level.
+
+The built-in `Orange` dataset contains repeated measurements of **trunk circumference (millimeters)** at different **ages (days)** for five trees. We will first examine one tree, **Tree 3**, to understand an S-shaped growth curve.
+
+```{r orange-explore}
+data(Orange)
+orange3 <- subset(Orange, Tree == "3")
+
+orange3
+nrow(orange3)
+
+plot(orange3$age, orange3$circumference,
+     pch = 19, col = "darkgreen",
+     xlab = "Tree age (days)", ylab = "Trunk circumference (mm)",
+     main = "Orange Tree 3: Does growth begin to level off?")
+```
+
+**Question before fitting:** Would a line that grows without limit be realistic forever? Honestly, i don't know yet if there are any phenomena existing where something grows without a limit, because as far as i know, everything has its own limit because real world growth is always constrained with environmental factors and others. Moreover, all of us, both living and nonliving, are part of a system, which means that if one subsystem is affected by some factor, it affects the other subsystems. 
+
+Which shape—straight line, exponential increase, or growth toward a plateau—seems reasonable in this setting? For the `Orange` dataset, the graph showed a plateau at the end of the graph. Thus, the shape with a plateau seemed to be reasonable in that setting.
+
+## 13. Fit a logistic GROWTH curve with SSlogis()
+
+A logistic growth curve increases, then gradually levels off. Its commonly used form is:
+
+$$\hat y=\frac{\mathrm{Asym}}{1+\exp\left(\frac{\mathrm{xmid}-x}{\mathrm{scal}}\right)}$$
+
+Read the three parameters this way:
+
+| Parameter | Everyday interpretation | Important caution |
+|:-----------------------|:-----------------------|:-----------------------|
+| `Asym` | Upper level the fitted growth curve approaches | An estimate of a plateau, not a guaranteed biological maximum |
+| `xmid` | Age when the fitted curve reaches **half** of `Asym` | Not necessarily the beginning or end of growth |
+| `scal` | Controls how quickly the curve changes around its midpoint | For positive `scal`, a **larger** value means a more gradual rise, not a faster rise |
+
+R's `SSlogis()` is a **self-starting** function. It provides starting estimates automatically from the data in ordinary cases, which makes it a useful first example of nonlinear growth modeling.
+
+```{r orange-logistic-fit}
+orange_logistic <- nls(
+  circumference ~ SSlogis(age, Asym, xmid, scal),
+  data = orange3
+)
+
+summary(orange_logistic)
+coef(orange_logistic)
+```
+
+**Do not confuse these two models:**
+
+- `glm(am ~ wt, family = binomial())`: binary logistic **regression**, returning the probability of an event.
+- `nls(circumference ~ SSlogis(...))`: continuous logistic **growth**, returning a predicted trunk circumference in millimeters.
+
+They are not interchangeable merely because both involve an S-shaped mathematical expression.
+
+### Plot what the model predicts
+
+```{r orange-fitted-curve}
+future_ages <- data.frame(
+  age = seq(min(orange3$age), max(orange3$age), length.out = 150)
+)
+future_ages$predicted <- predict(orange_logistic, newdata = future_ages)
+
+plot(orange3$age, orange3$circumference,
+     pch = 19, col = "darkgreen",
+     xlab = "Age (days)", ylab = "Circumference (mm)",
+     main = "Tree 3: Observations and fitted logistic curve")
+lines(future_ages$age, future_ages$predicted,
+      col = "purple", lwd = 2)
+legend("bottomright", c("Observed", "Fitted logistic curve"),
+       pch = c(19, NA), lty = c(NA, 1),
+       col = c("darkgreen", "purple"), bty = "n")
+```
+
+```{r orange-parameter-interpretation}
+pars_orange <- coef(orange_logistic)
+
+orange_parameter_table <- data.frame(
+  Parameter = names(pars_orange),
+  Estimate = as.numeric(pars_orange)
+)
+orange_parameter_table
+
+# What does the model predict near its fitted midpoint?
+midpoint_age <- unname(pars_orange["xmid"])
+predict(orange_logistic, newdata = data.frame(age = midpoint_age))
+
+# Compare this prediction with half of the estimated asymptote.
+unname(pars_orange["Asym"] / 2)
+```
+
+**Interpretation checkpoint 10:** Use your actual coefficients to write three sentences: one about the estimated plateau, one about the midpoint age, and one about the meaning of `scal`. Do **not** describe `scal` as “percentage growth per day.” **The model estimated that the tree's circumference reaches plateau at 158.8mm. At 734.8th day of the tree, it reaches midpoint of its circumference growth where it reaches at plateau (or where the tree reaches half of its estimated plateau). 401 days is the gradual growth curve at around midpoint of tree's circumference**
+
+## 14. Does the logistic curve actually deserve to win?
+
+One attractive graph is not sufficient evidence. Compare it with a simpler straight-line model using the **same Tree 3 observations**.
+
+```{r orange-compare-fit}
+orange_line <- lm(circumference ~ age, data = orange3)
+
+orange_comparison <- data.frame(
+  Model = c("Straight-line lm", "Logistic-growth nls"),
+  Parameters = c(length(coef(orange_line)), length(coef(orange_logistic))),
+  AIC = c(AIC(orange_line), AIC(orange_logistic)),
+  Training_RMSE = c(
+    rmse(orange3$circumference, predict(orange_line)),
+    rmse(orange3$circumference, predict(orange_logistic))
+  )
+)
+orange_comparison
+```
+
+AIC values can be compared here because both models are fitted to the **same outcome on the same scale** and the same observations, using Gaussian-error likelihood-based fits. But remember: these are only **seven measurements from one tree**. A lower AIC does not guarantee reliable predictions for other trees or for ages well beyond the observed range.
+
+```{r orange-residual-check}
+old_par <- par(mfrow = c(1, 2))
+plot(fitted(orange_line), residuals(orange_line),
+     pch = 19, main = "Straight line: residuals",
+     xlab = "Fitted circumference", ylab = "Residual")
+abline(h = 0, lty = 2, col = "gray40")
+plot(fitted(orange_logistic), residuals(orange_logistic),
+     pch = 19, main = "Logistic curve: residuals",
+     xlab = "Fitted circumference", ylab = "Residual")
+abline(h = 0, lty = 2, col = "gray40")
+par(old_par)
+```
+
+**Interpretation checkpoint 11:** Which candidate is preferred by AIC? **Logistic-growth NLS** Which has the smaller training RMSE? **Logistic-growth NLS too** Do the residual plots support that judgment? **Kind of. The residuals look kind of showing some pattern, but the dataset only has 7 observed values** Why should we be careful about generalizing from seven measurements on a single tree? **because the number of its measurements may not be enough to really capture the actual relationship of that single tree**
+
+### Optional extension: Another curve that levels off
+
+A different biological process might approach its plateau without the same S-shape. The **Michaelis–Menten** function, introduced in the original lecture, is:
+
+$$\hat y=\frac{V_m x}{K+x}$$
+
+Here $V_m$ is a limiting response and $K$ is the predictor value at which the predicted response reaches half of $V_m$ (for positive parameter values). The built-in `Puromycin` dataset allows you to explore this form.
+
+```{r optional-michaelis-menten, eval=FALSE}
+# Optional independent extension: run after exploring the dataset.
+treated <- subset(Puromycin, state == "treated")
+
+# SSmicmen() is a self-starting Michaelis-Menten model in base R.
+mm_fit <- nls(rate ~ SSmicmen(conc, Vm, K), data = treated)
+summary(mm_fit)
+coef(mm_fit)
+
+# Your task: interpret Vm and K, then inspect model residuals.
+```
+
+**Think about model choice:** Logistic growth and Michaelis–Menten saturation are both nonlinear curves, but they imply different mechanisms and shapes. Do not choose whichever one produces the prettiest picture without a reason.
+
+## 15. A decision checklist before you report a nonlinear model
+
+| Question | What good evidence looks like | Common mistake |
+|:-----------------------|:-----------------------|:-----------------------|
+| **Is the outcome appropriate?** | Continuous measurement and a plausible mean function | Forcing a curve because it looks sophisticated |
+| **Does the curve have meaning?** | Parameters correspond to quantities in the problem | Using an equation with no explanation of its parameters |
+| **Did fitting converge?** | Reasonable starting values, stable fit, inspected diagnostics | Calling convergence proof that the model is true |
+| **Are the errors acceptable?** | Residuals checked for pattern, spread, and unusual cases | Reporting only coefficient p-values |
+| **Was the comparison fair?** | Same outcome scale and observations; appropriate metric | Comparing incompatible AICs or RMSE units |
+| **Will it generalize?** | Held-out or otherwise appropriate evaluation when possible | Declaring training fit to be future accuracy |
+| **Is the recommendation supported?** | Practical statement and explicit limitations | Claiming causation or certainty from fitted associations |
+
+### A short example of reporting the findings
+
+> *The data show a curved relationship between [predictor] and [outcome]. We fitted a [type of curve] because [scientific or contextual reason]. The fitted parameter [name] suggests [interpretation with units]. In comparison with [baseline], the model showed [specific evidence from AIC, residuals, or held-out error]. However, [important limitation]. Therefore, the model may be useful for [bounded, realistic purpose], rather than for [unsupported broader claim].*
+
+**Do not copy the placeholders as your answer.** Your interpretation must contain the actual results and units from the analysis you performed.
+
+# INTEGRATED LABORATORY \| Work independently and defend the curve
+
+The exercises below build on the original Week 13–14 laboratory, but **the answers are deliberately not pre-written**. You must run the relevant code, inspect your own output, and explain the decisions you make. A valid knitted file with incorrect reasoning is **not** complete work.
+
+## Lab A. Understand a curve before fitting it
+
+A classmate fits `lm(y ~ x + I(x^2))` and writes: “I used nonlinear least squares because the graph is curved.”
+
+1.  Identify exactly what is wrong with that claim.
+**This model, `lm(y ~ x + I(x^2))`, is linear, not a nonlinear model. **
+
+2.  Explain the role of `I(x^2)` in R.
+**It's a linear regression with a quadratic term.`I()` function in R means 'as is'. It regresses Y against the X squared (Günal, 2014). `I(x^2)` tells the R to take the expression literally. Günal (2014) also mentioned that this expression, `x^2`, is taken differently in R which means to include x and the 2-way interaction of x. If the formula is `x + x^2`, R translates it to `x + x`. Since there'd be two Xs, one of the two Xs will be removed. **
+
+```{r}
+# Sample data
+data <- data.frame(
+  x = 1:5,
+  y = c(3, 5, 9, 15, 23)
+)
+
+model1 <- lm(y ~ x + x^2, data = data)
+model2 <- lm(y ~ x + I(x^2), data = data)
+
+## asked help from chatgpt on how to extract the individual values of each model
+model1_values = model.matrix(model1)
+model2_values = model.matrix(model2)
+
+model1_values
+model2_values
+```
+
+3.  Give an example of a curve with a genuinely nonlinear parameter.
+**A curve that gives a real nonlinear parameter should not follow any linear formulas. It must have a formula like the exponential, power-law, michaelis-menten, logistic growth (in NLS), or any formula that doesn't follow linearly**
+
+```{r}
+set.seed(1314)
+
+x_example <- seq(0,10, length.out = 40)
+
+x_true_A <- 10
+x_true_k <- 0.20
+
+y_example <- x_true_A * exp(x_true_k * x_example) + rnorm(length(x_example), mean=0, sd=1.5)
+
+x_exp_data <- data.frame(x = x_example, y = y_example)
+
+nls_curve <- nls(y ~ A * exp(k*x), data = x_exp_data, start=list(A=8, k=0.15))
+
+plot(x_exp_data$x, x_exp_data$y, 
+     pch = 19, col="gray35",
+     xlab="Predictor x", ylab="Observed outcome y",
+     main = "Sample curve with nonlinear using exponential model")
+
+curve(predict(nls_curve, newdata=data.frame(x=x)),
+      from = 0, to = 10, add = TRUE, col = "firebrick", lwd = 2)
+```
+
+4.  Explain when a polynomial might be useful despite not being a nonlinear-in-parameters model.
+**It is useful when the relationship between the response and predictor variables is curved, but that phenomena is linear in its parameters.**
+ 
+
+**Required evidence:** A brief explanation and an R example you executed. Do not answer only “because it is wrong.”
+
+## Lab B. Create and fit an exponential growth process
+
+Simulate data using the mean function $y=10e^{0.2x}$, add modest noise, and fit `nls()`.
+
+```{r lab-growth-starter, eval=FALSE}
+# BEGIN YOUR WORK (complete and run this chunk)
+set.seed(123)
+x <- seq(0, 10, length.out = 30)
+y <- 10 * exp(0.2 * x) + rnorm(length(x), 0, 1)
+growth_data <- data.frame(x, y)
+
+# TODO: Create growth_fit using nls().
+growth_fit <- nls(y ~ A * exp(k*x), data=growth_data, start=list(A=8, k=0.15))
+
+# TODO: Show coef(), fitted(), and summary().
+coef(growth_fit)
+fitted(growth_fit)
+summary(growth_fit)
+
+# TODO: Plot the data and fitted curve.
+plot(growth_data$x, growth_data$y,
+     pch=19, col="gray15",
+     xlab="Predictor x", ylab = "Outcome y")
+
+curve(predict(growth_fit, newdata = data.frame(x=x)),
+      from = 0, to = 10, add=TRUE, col="firebrick", lwd=2)
+
+# TODO: Explain both estimated parameters using the correct units.
+
+A_hat <- unname(coef(growth_fit)["A"])
+k_hat<- unname(coef(growth_fit)["k"])
+
+int_val <- data.frame(
+  quantity=c("Estimated level at x=0","One-unit multiplier", "One-unit percentage change"),
+  value=c(A_hat, exp(k_hat), 100*(exp(k_hat)-1))
+)
+round(int_val$value, 3)
+
+```
+
+**Your analysis must answer:** What do the estimated parameters mean? Did the residual plot reveal any concerns? Would you trust this model beyond the observed $x$ range?
+
+The model's predicted outcome starts at 10.03 units when x=0. For each additional unit of x, the expected outcome is multiplied by approximately 22.03% change. 
+
+```{r}
+plot(fitted(growth_fit), residuals(growth_fit), pch=19,
+     xlab = "Fitted outcome", ylab="Observed-fitted",
+     main = "Resiuals vs. predictions")
+abline(h=0, lty=2, col="gray40")
+```
+
+Based on the residual plot above, there are no noticeable patterns found and the residuals seem to be in constant variance.
+
+I would not trust the model when used beyond the observed x range because that would be extrapolation. It's risky because the fitted model on current values doesn't mean that it's reliable to predict beyond the data. 
+
+## Lab C. Compare log transformation with direct nonlinear fitting
+
+Using your growth data from Lab B:
+
+1.  Fit `lm(log(y) ~ x)` **only after checking that all `y` values are positive**.
+2.  Convert the fitted log-intercept back to the original starting-level scale.
+3.  Fit the same exponential mean function using `nls()`.
+4.  Compare predictions using RMSE and MAE on the **original y scale**.
+5.  Explain why the two methods can yield different parameter estimates.
+
+**Interpretation trap:** Does a lower training RMSE prove the better model for unseen cases? Justify your answer.
+
+```{r}
+growth_fit_lm <- lm(log(y) ~ x, data = growth_data)
+
+coefficients <- coef(growth_fit_lm)
+
+log_intercept <- coefficients[1]
+
+A_estimate <- exp(log_intercept) ## A = e ^ logged y-intercept
+
+k_estimate <- coefficients[2]
+
+# all(growth_data$y > 0)
+
+growth_fit_nls <- nls(y ~ A *exp(k*x), data=growth_data,
+                      start = list(A=9, k=0.18))
+
+coef(growth_fit_nls)
+c(A_lm = A_estimate, k_lm = k_estimate)
+
+growth_data$pred_lm<- exp(predict(growth_fit_lm, newdata = growth_data))
+growth_data$pred_exp <- predict(growth_fit_nls, newdata = growth_data)
+
+comparison_training_2 <- data.frame(
+  Model = c("log lm", "nls"),
+  RMSE_original_y = c(
+    rmse(growth_data$y, growth_data$pred_lm),
+    rmse(growth_data$y, growth_data$pred_exp)
+  ),
+  MAE_original_y = c(
+    mae(growth_data$y, growth_data$pred_lm),
+    mae(growth_data$y, growth_data$pred_exp)
+  )
+)
+
+comparison_training_2
+```
+
+
+
+## Lab D. Exponential decay and half-life
+
+Using the original lab's short decay dataset:
+
+| Time ($x$)   |   0 |   1 |   2 |   3 |   4 |   5 |
+|:-------------|----:|----:|----:|----:|----:|----:|
+| Amount ($y$) | 100 |  60 |  35 |  20 |  12 |   8 |
+
+Fit $y=Ae^{kx}$ with sensible starting values (for example, $A=100$, $k=-0.5$). Then:
+
+1.  Explain the meaning of the fitted `A` and `k`.
+2.  Calculate the fitted half-life **and state its time units**.
+3.  Predict the amount at $x=6$.
+4.  Inspect residuals and state one limitation of using only six observations.
+
+```{r lab-decay-starter, eval=FALSE}
+time <- 0:5
+amount <- c(100, 60, 35, 20, 12, 8)
+small_decay <- data.frame(time, amount)
+
+# TODO: Use nls(amount ~ A * exp(k * time), ...).
+# TODO: Extract k from coef() before computing half-life.
+# TODO: Produce at least one diagnostic and a written conclusion.
+```
+
+## Lab E. Orange-tree growth: Think like an analyst
+
+Return to `orange3` and `orange_logistic` in this tutorial.
+
+1.  Explain what each logistic growth parameter means **without calling this a binary classification model**.
+2.  Compare a linear and a logistic growth curve using actual R output.
+3.  Identify what you can conclude from this **single tree** and what you cannot conclude about all orange trees.
+4.  Recommend one additional type of evidence that would improve confidence in the proposed growth model.
+
+**Challenge:** Suppose a student says, “The asymptote is an exact maximum trunk circumference that the tree can never exceed.” Explain why this claim is stronger than the fitted model supports.
+
+## Lab F. Explain a modeling failure
+
+Consider this proposed model:
+
+```{r lab-model-critique, eval=FALSE}
+# A deliberately questionable workflow (DO NOT treat as a best practice).
+model <- lm(log(y) ~ x, data = my_data)
+# The analyst has not checked whether y is strictly positive.
+# The analyst reports log-scale RMSE against another model's original-scale RMSE.
+# The analyst uses the same observations for selection and final testing.
+```
+
+Identify **three separate problems** in this workflow and propose a correction for each. Your explanation should connect the code, statistical assumption, and consequence—not merely repeat the words “data leakage” or “invalid model.”
+
+# Closing reflection \| A curve is not a conclusion
+
+A nonlinear model can be useful because the world does not always follow straight lines. But merely fitting a visually impressive curve does not make your analysis convincing.
+
+Before submitting your knitted notebook, you should be able to say:
+
+1.  **Why this curve?** What real-world behavior makes its shape reasonable?
+2.  **Why these parameters?** What do they mean in the actual measurement units?
+3.  **How was it fitted?** What is the objective function and what role did starting values play?
+4.  **What could be wrong?** What do the residuals, limited observations, and model assumptions tell you?
+5.  **What can we recommend?** Which specific conclusion follows from the evidence, and which conclusion does not?
+
+**Final reminder:** Your lecture materials are **anchors, not boundaries**. Practice in RStudio, track the objects you create, knit your file, inspect unexpected results, and explain your model in words a non-statistician can understand. If you cannot defend the curve, the code alone is not enough.
+
+## Further reading and built-in documentation
+
+These are optional references for interpreting the functions used in the tutorial. R's help files are available offline in RStudio:
+
+```{r help-topics, eval=FALSE}
+?lm
+?glm
+?nls
+?SSlogis
+?SSmicmen
+?Orange
+?Puromycin
+```
+
+- R `stats` documentation for `nls()`, `SSlogis()`, and `SSmicmen()`.
+- R `datasets` documentation for `Orange` and `Puromycin`.
+- Refer to the earlier Weeks 10–12 tutorial for the meaning and limitations of AIC, model selection, and train/test validation.
+
+
+# References
+
+Günal. (2014, November 20). What is the difference between x^2 and I(x^2) in R? Stack Overflow. https://stackoverflow.com/questions/27050431/what-is-the-difference-between-x2-and-ix2-in-r
